@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "types": ["node"],
+
+    "rootDir": "src",
+    "outDir": "dist",
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "verbatimModuleSyntax": true,
+
+    // Node strips types at runtime rather than compiling them, so the source
+    // must contain no syntax that needs emitting (enum, namespace, parameter
+    // properties). This makes tsc reject it instead of Node failing at runtime.
+    "erasableSyntaxOnly": true,
+
+    // Relative imports name the real file ("./app.ts") because that is what
+    // Node resolves when running TypeScript directly. tsc rewrites them to
+    // ".js" on emit so the built output in dist/ resolves too.
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+
+    "skipLibCheck": true,
+    "sourceMap": true
+  },
+  "include": ["src/**/*.ts"]
+}

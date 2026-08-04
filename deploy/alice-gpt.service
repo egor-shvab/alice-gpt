@@ -1,0 +1,37 @@
+[Unit]
+Description=alice-gpt — Yandex Alice skill backend
+Documentation=https://yandex.ru/dev/dialogs/alice/doc/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alice-gpt
+Group=alice-gpt
+WorkingDirectory=/opt/alice-gpt
+
+# Configuration comes from /opt/alice-gpt/.env, which the app reads via dotenv.
+# Deliberately no EnvironmentFile= here, so there is exactly one source of config.
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node dist/server.js
+
+Restart=on-failure
+RestartSec=5
+
+# The app closes the listener and drains in-flight requests on SIGTERM.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+# The data directory is the only thing the service needs to write.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/alice-gpt/data
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=alice-gpt
+
+[Install]
+WantedBy=multi-user.target

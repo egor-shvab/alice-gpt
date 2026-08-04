@@ -1,0 +1,22 @@
+# Alice requires a publicly reachable HTTPS webhook with a valid certificate.
+# Caddy obtains and renews one from Let's Encrypt automatically.
+#
+# Replace the hostname, then: caddy validate --config Caddyfile && systemctl reload caddy
+
+alice.example.com {
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:3000 {
+		# Alice gives up at ~3s; failing fast beats holding a doomed connection.
+		transport http {
+			response_header_timeout 5s
+		}
+	}
+
+	log {
+		output file /var/log/caddy/alice-gpt.log {
+			roll_size 20MiB
+			roll_keep 7
+		}
+	}
+}

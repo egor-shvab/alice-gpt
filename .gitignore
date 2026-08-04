@@ -1,0 +1,14 @@
+node_modules/
+dist/
+
+# Secrets — only .env.example is committed
+.env
+.env.local
+
+# Runtime state, not source. Conversation history is personal data, and
+# system-prompt.txt is generated from DEFAULT_SYSTEM_PROMPT then edited per
+# deployment — versioning it would conflict with the server's copy.
+data/
+
+*.log
+npm-debug.log*
