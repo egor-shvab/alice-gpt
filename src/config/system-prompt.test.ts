@@ -51,4 +51,9 @@ describe("loadSystemPrompt", () => {
   it("keeps the brevity rule in the default, since latency depends on it", () => {
     assert.match(DEFAULT_SYSTEM_PROMPT, /две-три фразы/);
   });
+
+  it("names the assistant and fixes its grammatical gender", () => {
+    assert.match(DEFAULT_SYSTEM_PROMPT, /Мимир/);
+    assert.match(DEFAULT_SYSTEM_PROMPT, /мужском роде/);
+  });
 });
