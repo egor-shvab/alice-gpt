@@ -4,13 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-The repository is empty — nothing has been scaffolded yet. Everything below is the agreed project spec, not a description of existing code. When you scaffold, update the Commands section with the real script names.
+Implemented and green: 83 tests across both routes, both services, config loading, and log hygiene; `npm run typecheck && npm test && npm run lint` passes with no network access and no real API key.
 
-See [ROADMAP.md](ROADMAP.md) for the phased implementation plan and the rationale behind the architectural decisions summarized here.
+What is left happens outside the repository — provisioning a server, pointing a Yandex Dialogs skill at the webhook, and testing on a real device. [DEPLOY.md](DEPLOY.md) is the procedure, including the measured model-latency numbers and the region constraint on the Gemini API.
 
 ## What this is
 
 A backend for a Yandex Alice voice skill. It receives Alice webhook requests over HTTP, keeps a per-user conversation history in JSON files, forwards the full history to the Gemini API, and returns the model's reply in Alice's response format.
+
+The assistant is named Мимир and answers in Russian; the persona lives entirely in `data/system-prompt.txt`.
 
 There is no database. Per-user history lives in one JSON file per user under `data/conversations/`.
 
@@ -31,61 +33,87 @@ Two consequences worth knowing before editing:
 
 ```
 src/
-  config/env.ts        # env parsing + validation, single source of config
-  routes/alice.ts      # POST /alice   — the Alice webhook
-  routes/history.ts    # POST /history/clear
-  services/gemini.ts   # Gemini calls, system prompt
-  services/history.ts  # all file I/O for conversation history
-  schemas/alice.ts     # Zod schemas for incoming Alice payloads
-  app.ts               # Fastify instance, routes, error handler
-  server.ts            # listen()
-data/
-  conversations/       # <userId>.json, one file per user
-  system-prompt.txt    # loaded at startup
+  config/env.ts            # env parsing + validation, single source of config
+  config/system-prompt.ts  # loads data/system-prompt.txt at startup, creates it if absent
+  routes/alice.ts          # POST /alice — the Alice webhook
+  routes/history.ts        # POST /history/clear — secret-protected
+  services/gemini.ts       # Gemini calls, typed failures, startup preflight
+  services/history.ts      # all file I/O for conversation history
+  schemas/alice.ts         # Zod schemas for Alice payloads, user id resolution
+  app.ts                   # Fastify instance, routes, error handler, GET /health
+  server.ts                # builds services, preflight, purge timer, listen(), graceful shutdown
+  test-helpers.ts          # buildTestApp with stubbed services, sample Alice payloads
+  privacy.test.ts          # log hygiene, asserted across routes rather than per module
+data/                      # git-ignored: runtime state, not source
+  conversations/           # <userId>.json, one file per user
+  system-prompt.txt        # the persona; edited per deployment
+deploy/
+  alice-gpt.service        # systemd unit
+  Caddyfile                # TLS reverse proxy in front of Fastify
 ```
 
-`buildApp(deps)` in `app.ts` returns a configured Fastify instance and binds no port; `server.ts` constructs the real services and calls `listen()`. Services are passed in as arguments rather than imported directly, so tests inject stubs instead of mocking modules — keep it that way.
+Tests sit next to their subject (`src/services/history.test.ts`), except `privacy.test.ts`, which is a property of the whole app.
+
+`buildApp(deps)` in `app.ts` returns a configured Fastify instance and binds no port; `server.ts` constructs the real services and calls `listen()`. Services are passed in as arguments rather than imported directly, so tests inject stubs instead of mocking modules — keep it that way. Choosing `node:test`, which has no module mocking, is what enforces it.
 
 ## Rules that shape the code
 
-**File I/O is confined to `services/history.ts`.** Routes, the Gemini service, and everything else go through that service — they never touch `fs` directly. The service owns: reading a user's history, appending a user message, appending an assistant reply, clearing history, creating the file on first message, and persisting after each change.
+**File I/O is confined to `services/history.ts`.** Routes, the Gemini service, and everything else go through that service — they never touch `fs` directly. The service owns: reading a user's history, appending a user message, appending an assistant reply, clearing history, creating the file on first message, persisting after each change, and purging idle conversations.
 
 **History format is deliberately minimal** — a flat JSON array of `{ role: "user" | "assistant", content: string }`. Don't enrich it with timestamps, ids, or metadata unless a feature actually needs them.
 
-**History is trimmed on every write.** The cap comes from an env var (default 20 messages); when exceeded, drop the oldest and keep the most recent. This is what keeps requests inside the context window, bounded in cost, and — most importantly — fast. It is not optional cleanup.
+**History is trimmed on every write.** The cap comes from an env var (default 20 messages); when exceeded, drop the oldest and keep the most recent. This is what keeps requests inside the context window, bounded in cost, and — most importantly — fast. It is not optional cleanup. Trimming also drops any leading assistant message: Gemini rejects a history that opens with a model turn.
+
+**Writes are serialized per user and atomic.** An in-process promise chain keyed by user id prevents overlapping read-modify-write from losing messages, and every write goes to a temp file that is then renamed, so a crash cannot leave truncated JSON that permanently breaks that user. Both are safe only because a single process owns the data directory — see the deployment constraint below.
 
 **The full history is sent to Gemini on every request.** The model holds no state between calls, which is why history length is a direct input to the latency budget below.
 
-**A turn is persisted as a pair, after the model answers.** The route builds the request in memory from stored history plus the new message, then writes both messages atomically via `addExchange()` once a reply exists. Appending the user message before the call would leave dangling half-turns in history whenever Gemini fails or times out.
+**A turn is persisted as a pair, after the model answers.** The route builds the request in memory from stored history plus the new message, then writes both messages atomically via `addExchange()` once a reply exists. Appending the user message before the call would leave dangling half-turns in history whenever Gemini fails or times out. `HistoryService` still exposes the single-message appends, but the route does not use them.
 
 **Latency is the binding constraint.** Alice drops the webhook at ~3 seconds. Four things defend that budget and none are optional:
 
 - **A flash-lite model** (`gemini-3.5-flash-lite`, measured ~750–870 ms). Do not switch models casually — measure first. Model names get retired (`gemini-2.5-flash` now 404s for new keys), and **"thinking" models are unusable here**: reasoning tokens are drawn from `maxOutputTokens`, so at 250 tokens the model spends ~237 thinking and emits a truncated fragment.
 - **`thinkingConfig` is omitted unless `GEMINI_THINKING_BUDGET` is set** — flash-lite models reject the field with a 400.
-- **`maxOutputTokens` ≈ 250** plus a system prompt demanding two-to-three spoken sentences.
+- **`maxOutputTokens` ≈ 250** plus a system prompt demanding two-to-three spoken sentences. This is not only a latency trick: users cannot skim speech, so the constraint that makes the skill fast also makes it better to use.
 - **A ~2.2s deadline** on the call, with a spoken apology on timeout.
-
-**Startup preflight** (`checkModelAvailable`) verifies the key and model and opens the TLS connection. Without it the first request after a restart pays ~1.3s of handshake and times out. It exits the process on an `auth` or `model` failure — those never self-heal — and only warns on anything transient.
 
 Anything that lengthens replies or history trades directly against this budget.
 
-**Gemini failures return HTTP 200 with a spoken apology**, never a 500 — Alice turns an HTTP error into a generic failure the user can't act on. History stays unchanged on failure.
+**Delivering a late answer on the following turn is rejected, not unimplemented.** It answers a question the user has already moved on from, and it puts pending state back into a service whose whole value is having none.
+
+**Startup preflight** (`checkModelAvailable`) verifies the key and model and opens the TLS connection. Without it the first request after a restart pays ~1.3s of handshake and times out. It exits the process on an `auth` or `model` failure — those never self-heal — and only warns on anything transient.
+
+**Gemini failures return HTTP 200 with a spoken apology**, never a 500 — Alice turns an HTTP error into a generic failure the user can't act on. History stays unchanged on failure. The apology is specific to the typed failure kind (timeout, blocked, empty).
 
 **Replies are capped at 1024 characters**, truncated at a sentence boundary. Alice rejects longer text outright.
 
-**The system prompt is data, not code.** It is read from the text file at `data/system-prompt.txt` (path configurable via env) at startup. If the file is missing, the app creates it with a default template. Editing the prompt must never require a code change.
+**The system prompt is data, not code.** It is read from the text file at `data/system-prompt.txt` (path configurable via env) at startup and held for the process lifetime; a restart picks up edits, and re-reading per request would add a filesystem hit to the latency budget for nothing. If the file is missing, the app creates it with a default template. Editing the prompt must never require a code change.
 
 **`/alice` is the only conversational route.** No `/chat` or other test endpoints — the route is the Alice webhook contract from the start, so pointing a skill at it requires no rework. Its flow: identify the user from the Alice payload → load history → append the user message → call Gemini with the full history → append the reply → return Alice-shaped JSON.
 
-**The user id is `session.user.user_id`, falling back to `session.application.application_id`** — the account id follows a signed-in user across devices but is absent when they aren't signed in; the device id is always present. It becomes the history filename, so sanitize it first (whitelist or hash): an opaque external string interpolated into a path is a traversal risk.
+**Some utterances never reach the model.** An empty command (skill launch) gets the greeting or the help text; «помощь» and «что ты умеешь» get help; «хватит» closes the session; reset phrases like «начни заново» clear history inline. The phrase sets live at the top of `routes/alice.ts` and are matched after normalization (lowercased, ё→е, punctuation stripped). Help and exit are also certification requirements for a published skill.
 
-**Every incoming request is validated with Zod**, and validation failures return JSON through the single shared error handler registered in `app.ts`.
+**`POST /history/clear` exists alongside the spoken reset** because an HTTP route is unreachable from inside a voice session and a spoken phrase is unreachable from operations. It is guarded by a shared secret compared in constant time, checked before the body is parsed so an unauthorized caller learns nothing.
+
+**Conversation text and secrets are never logged**, at any level. Logs carry ids, latency, token counts, and error kinds. `privacy.test.ts` asserts this at trace level and will fail if a new log line leaks an utterance, a reply, or the admin secret.
+
+**Idle conversations are deleted.** Files untouched for `HISTORY_RETENTION_DAYS` (default 30) are purged at startup and every 24 hours after. A skill serving Russian users stores personal data, so retention is a requirement, not housekeeping.
+
+**The user id is `session.user.user_id`, falling back to `session.application.application_id`** — the account id follows a signed-in user across devices but is absent when they aren't signed in; the device id is always present. It becomes the history filename, so it is sanitized first: ids matching `[A-Za-z0-9_-]{1,64}` pass through, anything else is hashed, because an opaque external string interpolated into a path is a traversal risk.
+
+*Accepted limitation:* a user who signs in partway through jumps to a new id and appears to lose their history. Migrating between ids means tracking id pairs to prevent a rare, low-harm event. Documented, not built.
+
+**Every incoming request is validated with Zod**, and validation failures return JSON through the single shared error handler registered in `app.ts`. The Alice schemas are *loose* on purpose: Yandex extends the payload over time, and a strict schema would start rejecting requests that are perfectly valid.
+
+**One process, one disk.** All state is local JSON files, so serverless and horizontal scaling are both off the table — a second instance would not see the first one's history. The per-user write serialization assumes this too. Read DEPLOY.md before changing anything about how the app is run.
 
 ## Configuration
 
-All settings come from `.env` via `config/env.ts`, which parses and validates them once at startup and is the only module reading `process.env`. Invalid config exits at startup naming the bad variable — never a runtime 500 on someone's first request.
+All settings come from `.env` via `config/env.ts`, which parses and validates them once at startup and is the only module reading `process.env`. Invalid config exits at startup naming the bad variable — never a runtime 500 on someone's first request. `.env.example` documents every variable; keep the two in step.
 
-The set: Gemini API key, model name, system prompt path, conversations directory, max history messages (20), Gemini deadline ms (2200), max output tokens (250), port, log level.
+The set: `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_THINKING_BUDGET` (optional, normally unset), `GEMINI_TIMEOUT_MS` (2200), `GEMINI_MAX_OUTPUT_TOKENS` (250), `SYSTEM_PROMPT_PATH`, `CONVERSATIONS_DIR`, `MAX_HISTORY_MESSAGES` (20, and even, so trimming never splits an exchange), `HISTORY_RETENTION_DAYS` (30), `HISTORY_CLEAR_SECRET`, `PORT`, `LOG_LEVEL`, `NODE_ENV`.
+
+Only `GEMINI_API_KEY` and `HISTORY_CLEAR_SECRET` have no default; both are credentials.
 
 ## Style
 
