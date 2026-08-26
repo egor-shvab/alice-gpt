@@ -176,7 +176,7 @@ describe("POST /alice", () => {
       await cleanup();
     });
 
-    it("says something specific when the topic was refused", async () => {
+    it("says something specific when the answer was blocked", async () => {
       const gemini = stubGemini(async () => {
         throw new GeminiError("blocked", "safety");
       });
@@ -184,7 +184,7 @@ describe("POST /alice", () => {
 
       const response = await post(app, aliceRequest("Вопрос"));
 
-      assert.match(response.json().response.text, /не могу/);
+      assert.match(response.json().response.text, /ответ не прошёл/);
       await cleanup();
     });
 

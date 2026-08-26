@@ -52,8 +52,13 @@ describe("loadSystemPrompt", () => {
     assert.match(DEFAULT_SYSTEM_PROMPT, /две-три фразы/);
   });
 
-  it("names the assistant and fixes its grammatical gender", () => {
-    assert.match(DEFAULT_SYSTEM_PROMPT, /Мимир/);
+  it("fixes the assistant's grammatical gender without giving it a name", () => {
     assert.match(DEFAULT_SYSTEM_PROMPT, /мужском роде/);
+    assert.doesNotMatch(DEFAULT_SYSTEM_PROMPT, /Мимир/);
+  });
+
+  it("keeps the default free of topic restrictions", () => {
+    assert.doesNotMatch(DEFAULT_SYSTEM_PROMPT, /Чего делать нельзя|Не обсуждай/);
+    assert.match(DEFAULT_SYSTEM_PROMPT, /Запретных тем нет/);
   });
 });

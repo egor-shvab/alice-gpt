@@ -5,8 +5,8 @@ import type { HistoryService } from "./history.ts";
 /**
  * What the assistant does with a turn, and everything it says. Deliberately knows
  * nothing about HTTP or Alice's payload format: those follow Yandex's contract,
- * while this follows what we want Мимир to be, and the two change for entirely
- * different reasons.
+ * while this follows what we want the assistant to be, and the two change for
+ * entirely different reasons.
  */
 
 /** Spoken commands are short; anything longer is a mistake or abuse, so we never forward it. */
@@ -16,10 +16,11 @@ export const MAX_COMMAND_CHARS = 1500;
 const MIN_MODEL_BUDGET_MS = 250;
 
 export const GREETING =
-  "Здравствуйте! Меня зовут Мимир. Спросите меня о чём угодно, и я постараюсь коротко ответить.";
+  "Здравствуйте! Спросите меня о чём угодно, и я постараюсь коротко ответить.";
 
 export const HELP_TEXT =
-  "Я Мимир. Отвечаю на любые вопросы и помню, о чём мы говорили. Просто спросите что-нибудь. " +
+  "Я голосовой ассистент на основе нейросети. Отвечаю на любые вопросы и помню, о чём мы " +
+  "говорили. Просто спросите что-нибудь. " +
   "Чтобы начать разговор с чистого листа, скажите «начни заново», а чтобы выйти — «хватит».";
 
 export const GOODBYE = "До свидания! Обращайтесь, если что-то понадобится.";
@@ -163,8 +164,8 @@ export class DialogService {
 
     // Loading history happens before the model timer starts, so on a slow disk the
     // two could add up past Alice's cutoff — and then she speaks for us with a
-    // generic failure instead of us apologising in Мимир's voice. Give the model
-    // whatever is left, and if nothing is, do not call it at all.
+    // generic failure instead of our own apology. Give the model whatever is left,
+    // and if nothing is, do not call it at all.
     const budgetMs = turn.deadlineAt - startedAt;
     if (budgetMs < MIN_MODEL_BUDGET_MS) {
       log.warn({ budgetMs }, "turn budget spent before the model call");
@@ -235,8 +236,8 @@ export class DialogService {
 }
 
 /**
- * A refused topic is not a malfunction: the user asked something Мимир will not
- * discuss, and repeating the question is a perfectly reasonable thing for them to
+ * A refusal is not a malfunction: the user asked something Google's filters will
+ * not pass, and repeating the question is a perfectly reasonable thing for them to
  * do. Only genuine breakage counts towards the streak below.
  */
 function isMalfunction(failure: GeminiFailure): boolean {
@@ -253,7 +254,7 @@ function apologyFor(error: unknown, streak: number): string {
   const kind = error instanceof GeminiError ? error.kind : "unknown";
 
   if (kind === "blocked") {
-    return "Извините, эту тему я обсуждать не могу. Спросите меня о чём-нибудь другом.";
+    return "Извините, на этот вопрос ответ не прошёл. Попробуйте спросить по-другому.";
   }
 
   if (streak >= 3) {

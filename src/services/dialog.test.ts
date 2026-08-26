@@ -166,10 +166,10 @@ describe("DialogService", () => {
       assert.equal(result.failure, "timeout");
     });
 
-    it("says something different when the topic was refused", async () => {
+    it("says something different when the answer was blocked", async () => {
       const result = await failWith(new GeminiError("blocked", "safety"));
 
-      assert.match(result.text, /эту тему я обсуждать не могу/);
+      assert.match(result.text, /ответ не прошёл/);
       assert.equal(result.failure, "blocked");
     });
 
@@ -224,7 +224,7 @@ describe("DialogService", () => {
       assert.equal(gemini.calls.length, 0, "a doomed call must not be started");
     });
 
-    it("still answers in Мимир's voice rather than letting Alice cut in", async () => {
+    it("still answers in our own voice rather than letting Alice cut in", async () => {
       const { dialog } = await makeDialog();
 
       const result = await dialog.handleTurn(turn("Вопрос", { budgetMs: 0 }), silent);
@@ -291,7 +291,7 @@ describe("DialogService", () => {
       assert.equal(result.consecutiveFailures, 0);
     });
 
-    // A refused topic is the model working as intended, not Мимир breaking.
+    // A blocked answer is Google's filter, not our own breakage.
     it("does not count a refused topic", async () => {
       const { dialog } = await makeDialog(
         stubGemini(async () => {
@@ -302,7 +302,7 @@ describe("DialogService", () => {
       const result = await dialog.handleTurn(turn("Вопрос", { failures: 2 }), silent);
 
       assert.equal(result.consecutiveFailures, 2, "a refusal must not escalate");
-      assert.match(result.text, /эту тему я обсуждать не могу/);
+      assert.match(result.text, /ответ не прошёл/);
     });
 
     it("carries the streak across a turn that never reached the model", async () => {

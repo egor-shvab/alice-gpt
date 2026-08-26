@@ -3,6 +3,9 @@ import {
   type GenerateContentParameters,
   type GenerateContentResponse,
   GoogleGenAI,
+  HarmBlockThreshold,
+  HarmCategory,
+  type SafetySetting,
 } from "@google/genai";
 import type { Logger, Message } from "../types.ts";
 
@@ -45,6 +48,20 @@ export interface GeminiServiceOptions {
 
 /** Model-side reasons that mean "refused", as opposed to "finished" or "ran out of room". */
 const BLOCKING_FINISH_REASONS = new Set(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"]);
+
+/**
+ * The skill is private and never faces Yandex certification, so every filter we are
+ * allowed to switch off is off: a refusal here costs the user their answer and buys
+ * nothing. Google enforces its own floor regardless, which is why the "blocked"
+ * failure path still exists. Only the four categories the Gemini API accepts are
+ * sent — civic integrity is retired and the image ones are Vertex-only.
+ */
+const SAFETY_SETTINGS: SafetySetting[] = [
+  HarmCategory.HARM_CATEGORY_HARASSMENT,
+  HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+  HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+  HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+].map((category) => ({ category, threshold: HarmBlockThreshold.OFF }));
 
 export interface ReplyGenerator {
   /** `timeoutMs` overrides the configured deadline when the turn has less budget left. */
@@ -158,6 +175,7 @@ export class GeminiService implements ReplyGenerator {
         systemInstruction: this.systemPrompt,
         maxOutputTokens,
         abortSignal: controller.signal,
+        safetySettings: SAFETY_SETTINGS,
         // Omitted unless configured: flash-lite models reject the field with a 400,
         // and they do not reason before answering anyway.
         ...(this.thinkingBudget === undefined

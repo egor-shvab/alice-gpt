@@ -72,6 +72,25 @@ describe("GeminiService", () => {
     assert.equal(calls[0]?.config?.maxOutputTokens, 250);
   });
 
+  it("switches every safety filter it is allowed to switch off", async () => {
+    const { calls, generate } = capturing();
+
+    await makeService(generate).reply([], "Привет");
+
+    const settings = calls[0]?.config?.safetySettings ?? [];
+    assert.equal(settings.length, 4);
+    assert.ok(
+      settings.every((setting) => setting.threshold === "OFF"),
+      "a private skill filters nothing on our side",
+    );
+    assert.deepEqual(settings.map((setting) => setting.category).sort(), [
+      "HARM_CATEGORY_DANGEROUS_CONTENT",
+      "HARM_CATEGORY_HARASSMENT",
+      "HARM_CATEGORY_HATE_SPEECH",
+      "HARM_CATEGORY_SEXUALLY_EXPLICIT",
+    ]);
+  });
+
   it("omits thinkingConfig by default, because flash-lite models reject it", async () => {
     const { calls, generate } = capturing();
 

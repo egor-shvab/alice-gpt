@@ -1,6 +1,6 @@
 # alice-gpt
 
-Backend for a Yandex Alice voice skill. Alice posts to `/alice`, the service loads that user's conversation history, sends it to the Gemini API, and answers in Alice's response format. The assistant is named Мимир and speaks Russian.
+Backend for a Yandex Alice voice skill. Alice posts to `/alice`, the service loads that user's conversation history, sends it to the Gemini API, and answers in Alice's response format. The assistant has no persona beyond the prompt file and speaks Russian.
 
 No database: history is one JSON file per user under `data/conversations/`. No Docker, no queue, no cache — a single Node process on a single disk.
 
@@ -57,7 +57,7 @@ npm start          # run dist/
 
 ## Editing what it says
 
-The persona and all response rules live in `data/system-prompt.txt`, read at startup — edit it and restart, no code change. Keep answers to two or three spoken sentences: Alice abandons the webhook at about three seconds, and long replies are poor voice UX regardless.
+The persona and all response rules live in `data/system-prompt.txt`, read at startup — edit it and restart, no code change. The skill is meant for private use, so the prompt puts no topics off limits and Gemini's own safety filters are switched off in `src/services/gemini.ts`. Keep answers to two or three spoken sentences: Alice abandons the webhook at about three seconds, and long replies are poor voice UX regardless.
 
 ## Documentation
 

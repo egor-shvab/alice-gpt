@@ -12,7 +12,7 @@ What is left happens outside the repository — provisioning a server, pointing 
 
 A backend for a Yandex Alice voice skill. It receives Alice webhook requests over HTTP, keeps a per-user conversation history in JSON files, forwards the full history to the Gemini API, and returns the model's reply in Alice's response format.
 
-The assistant is named Мимир and answers in Russian; the persona lives entirely in `data/system-prompt.txt`.
+The assistant has no name and answers in Russian; the persona lives entirely in `data/system-prompt.txt`. The skill is used privately and never faces Yandex certification, so the prompt places no topic off limits and every Gemini safety filter that can be switched off is (`SAFETY_SETTINGS` in `services/gemini.ts`, all categories at `OFF`). Google still enforces its own floor, which is why the `blocked` path below survives.
 
 There is no database. Per-user history lives in one JSON file per user under `data/conversations/`.
 
@@ -60,7 +60,7 @@ Tests sit next to their subject (`src/services/history.test.ts`), except `privac
 
 ## Rules that shape the code
 
-**The route is transport; `services/dialog.ts` is behaviour.** `routes/alice.ts` does four things and no more: validate the payload, check the skill id, resolve the caller, and shape the reply for Alice — including the 1024-character speech cap, which is Alice's constraint. Everything the assistant *does* with a turn — phrase sets, greeting, help, exit, reset, the model call, the apology text — lives in `DialogService.handleTurn()`, which imports nothing from Fastify and knows nothing about Alice's JSON. The two follow different contracts (Yandex's payload format on one side, what we want Мимир to be on the other) and change for different reasons. It also means the conversation rules are tested directly, in `services/dialog.test.ts`, with no HTTP.
+**The route is transport; `services/dialog.ts` is behaviour.** `routes/alice.ts` does four things and no more: validate the payload, check the skill id, resolve the caller, and shape the reply for Alice — including the 1024-character speech cap, which is Alice's constraint. Everything the assistant *does* with a turn — phrase sets, greeting, help, exit, reset, the model call, the apology text — lives in `DialogService.handleTurn()`, which imports nothing from Fastify and knows nothing about Alice's JSON. The two follow different contracts (Yandex's payload format on one side, what we want the assistant to be on the other) and change for different reasons. It also means the conversation rules are tested directly, in `services/dialog.test.ts`, with no HTTP.
 
 `handleTurn` takes the request logger as an argument rather than holding one, so the service stays stateless and log lines stay correlated to the request.
 
@@ -81,7 +81,7 @@ Tests sit next to their subject (`src/services/history.test.ts`), except `privac
 - **A flash-lite model** (`gemini-3.5-flash-lite`, measured ~750–870 ms). Do not switch models casually — measure first. Model names get retired (`gemini-2.5-flash` now 404s for new keys), and **"thinking" models are unusable here**: reasoning tokens are drawn from `maxOutputTokens`, so at 250 tokens the model spends ~237 thinking and emits a truncated fragment.
 - **`thinkingConfig` is omitted unless `GEMINI_THINKING_BUDGET` is set** — flash-lite models reject the field with a 400.
 - **`maxOutputTokens` ≈ 250** plus a system prompt demanding two-to-three spoken sentences. This is not only a latency trick: users cannot skim speech, so the constraint that makes the skill fast also makes it better to use.
-- **Two deadlines that compose.** `GEMINI_TIMEOUT_MS` (2200) caps one model call; `TURN_DEADLINE_MS` (2600) caps the whole turn. History loads *before* the model timer starts, so without the second one a slow disk could push us past Alice's cutoff — and then she speaks for us with a generic failure instead of Мимир apologising. The model gets whichever is smaller, and if the budget is already spent it is not called at all.
+- **Two deadlines that compose.** `GEMINI_TIMEOUT_MS` (2200) caps one model call; `TURN_DEADLINE_MS` (2600) caps the whole turn. History loads *before* the model timer starts, so without the second one a slow disk could push us past Alice's cutoff — and then she speaks for us with a generic failure instead of our own apology. The model gets whichever is smaller, and if the budget is already spent it is not called at all.
 
 Anything that lengthens replies or history trades directly against this budget.
 
@@ -97,7 +97,7 @@ Preflight issues a **real, tiny generation through the same client the real call
 
 The counter is round-tripped through Alice rather than held in a `Map`, which keeps `DialogService` stateless — nothing to evict, nothing to race, it survives a restart, and it resets by itself when the conversation does. `state` is therefore parsed as `unknown` and read through `resolveFailureStreak`, which falls back to zero for anything unexpected: it is data we echoed ourselves, and it must never cost a user their answer.
 
-**A refused topic never counts towards the streak.** `blocked` means the model worked as intended and the user asked something Мимир will not discuss; telling them "у меня неполадки" would be a lie. Only genuine breakage escalates, and a single successful answer resets the count.
+**A refused topic never counts towards the streak.** With our safety settings at `OFF`, `blocked` means Google's own floor rejected the exchange — not our breakage, and not a position the assistant took; telling the user "у меня неполадки" would be a lie. Only genuine breakage escalates, and a single successful answer resets the count.
 
 **Replies are capped at 1024 characters**, truncated at a sentence boundary. Alice rejects longer text outright.
 

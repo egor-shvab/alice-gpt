@@ -119,7 +119,7 @@ curl -X POST https://your-host/history/clear -H "x-admin-secret: $HISTORY_CLEAR_
 
 **Alice says the skill is not responding.** Almost always latency. Check `journalctl -u alice-gpt | grep latencyMs`. If calls approach `GEMINI_TIMEOUT_MS`, lower `GEMINI_MAX_OUTPUT_TOKENS`, shorten `MAX_HISTORY_MESSAGES` (every stored message is re-sent on every request), or move to a faster model.
 
-**Every answer is an apology.** The model call is failing. `journalctl -u alice-gpt | grep GeminiError` names the reason: `auth` is a bad or region-blocked key, `model` is a retired or misspelled model name, `quota` is exhausted limits, `blocked` is a safety refusal on that particular question. `auth` and `model` stop the service from starting at all, so if it is running, look at the others first.
+**Every answer is an apology.** The model call is failing. `journalctl -u alice-gpt | grep GeminiError` names the reason: `auth` is a bad or region-blocked key, `model` is a retired or misspelled model name, `quota` is exhausted limits, `blocked` is a refusal by Google's own filters on that particular question — our `safetySettings` are already at `OFF`, so there is nothing left to loosen. `auth` and `model` stop the service from starting at all, so if it is running, look at the others first.
 
 **Only the first question after a restart fails.** The preflight is not completing. Check for `gemini preflight ok` in the log at startup; if it is missing or warns, the connection was never warmed and the first request pays the TLS handshake.
 
