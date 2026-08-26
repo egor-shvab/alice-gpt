@@ -3,6 +3,7 @@ import { ZodError } from "zod";
 import type { Env } from "./config/env.ts";
 import { registerAliceRoute } from "./routes/alice.ts";
 import { registerHistoryRoutes } from "./routes/history.ts";
+import { DialogService } from "./services/dialog.ts";
 import type { ReplyGenerator } from "./services/gemini.ts";
 import type { HistoryService } from "./services/history.ts";
 
@@ -59,7 +60,9 @@ export function buildApp(deps: AppDeps): FastifyInstance {
 
   app.get("/health", () => ({ status: "ok" }));
 
-  registerAliceRoute(app, deps);
+  const dialog = new DialogService({ history: deps.history, gemini: deps.gemini });
+
+  registerAliceRoute(app, { dialog, skillId: deps.env.ALICE_SKILL_ID });
   registerHistoryRoutes(app, {
     history: deps.history,
     clearSecret: deps.env.HISTORY_CLEAR_SECRET,

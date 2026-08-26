@@ -38,6 +38,32 @@ describe("loadEnv", () => {
     assert.throws(() => loadEnv({ ...required, PORT: "70000" }), /PORT/);
   });
 
+  describe("a variable that is declared but left empty", () => {
+    // `GEMINI_THINKING_BUDGET=` used to coerce to 0, which sends thinkingConfig to
+    // a model that rejects it — a blank line turning into an outage on every request.
+    it("counts as unset rather than coercing to zero", () => {
+      const env = loadEnv({ ...required, GEMINI_THINKING_BUDGET: "" });
+
+      assert.equal(env.GEMINI_THINKING_BUDGET, undefined);
+    });
+
+    it("falls back to the default when the variable has one", () => {
+      const env = loadEnv({ ...required, PORT: "", GEMINI_MODEL: "  " });
+
+      assert.equal(env.PORT, 3000);
+      assert.equal(env.GEMINI_MODEL, "gemini-3.5-flash-lite");
+    });
+
+    it("still fails loudly when the variable is required", () => {
+      assert.throws(() => loadEnv({ ...required, GEMINI_API_KEY: "" }), /GEMINI_API_KEY/);
+    });
+  });
+
+  it("leaves ALICE_SKILL_ID unset unless a deployment configures it", () => {
+    assert.equal(loadEnv(required).ALICE_SKILL_ID, undefined);
+    assert.equal(loadEnv({ ...required, ALICE_SKILL_ID: "abc-123" }).ALICE_SKILL_ID, "abc-123");
+  });
+
   it("returns a frozen object so config cannot drift at runtime", () => {
     const env = loadEnv(required);
 

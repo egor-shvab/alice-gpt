@@ -4,7 +4,7 @@ import {
   type GenerateContentResponse,
   GoogleGenAI,
 } from "@google/genai";
-import type { Message } from "./history.ts";
+import type { Logger, Message } from "../types.ts";
 
 export type GeminiFailure =
   | "timeout"
@@ -26,10 +26,6 @@ export class GeminiError extends Error {
   }
 }
 
-export interface GeminiLogger {
-  debug(obj: unknown, msg?: string): void;
-}
-
 /** The single network call, injectable so the failure paths can be tested offline. */
 export type GenerateContent = (
   request: GenerateContentParameters,
@@ -43,7 +39,7 @@ export interface GeminiServiceOptions {
   timeoutMs: number;
   /** Sent only when defined; flash-lite models reject the field. */
   thinkingBudget?: number;
-  logger?: GeminiLogger;
+  logger?: Logger;
   generate?: GenerateContent;
 }
 
@@ -63,7 +59,7 @@ export class GeminiService implements ReplyGenerator {
   private readonly thinkingBudget: number | undefined;
 
   /** Assignable after construction: the app's logger only exists once the app is built. */
-  logger: GeminiLogger | undefined;
+  logger: Logger | undefined;
 
   constructor(options: GeminiServiceOptions) {
     if (options.generate) {
@@ -160,15 +156,19 @@ const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
  * Startup check: confirms the key and model are usable, and — just as importantly —
  * opens the TLS connection so the first real question does not pay for the
  * handshake. Cold-start latency alone can exceed Alice's timeout.
+ *
+ * `fetchImpl` exists so the classification below can be tested without a network
+ * or a key, like the rest of the suite.
  */
 export async function checkModelAvailable(
   apiKey: string,
   model: string,
   timeoutMs = 5000,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}/models/${encodeURIComponent(model)}`, {
+    response = await fetchImpl(`${API_BASE}/models/${encodeURIComponent(model)}`, {
       headers: { "x-goog-api-key": apiKey },
       signal: AbortSignal.timeout(timeoutMs),
     });

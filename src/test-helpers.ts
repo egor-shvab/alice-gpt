@@ -6,7 +6,8 @@ import type { FastifyInstance } from "fastify";
 import { buildApp } from "./app.ts";
 import { type Env, loadEnv } from "./config/env.ts";
 import type { ReplyGenerator } from "./services/gemini.ts";
-import { HistoryService, type Message } from "./services/history.ts";
+import { HistoryService } from "./services/history.ts";
+import type { Message } from "./types.ts";
 
 /** A valid config for tests. Logging is silenced so test output stays readable. */
 export function testEnv(overrides: Record<string, string> = {}): Env {

@@ -2,13 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
-
-export type Role = "user" | "assistant";
-
-export interface Message {
-  role: Role;
-  content: string;
-}
+import type { Logger, Message } from "../types.ts";
 
 const MessageSchema = z.object({
   role: z.enum(["user", "assistant"]),
@@ -17,17 +11,11 @@ const MessageSchema = z.object({
 
 const HistorySchema = z.array(MessageSchema);
 
-/** Minimal structural subset of the Fastify/pino logger. */
-export interface HistoryLogger {
-  warn(obj: unknown, msg?: string): void;
-  info(obj: unknown, msg?: string): void;
-}
-
 export interface HistoryServiceOptions {
   dir: string;
   maxMessages: number;
   retentionDays: number;
-  logger?: HistoryLogger;
+  logger?: Logger;
 }
 
 /** Alice ids are opaque external strings, so only this shape is trusted as a filename. */
@@ -43,7 +31,7 @@ export class HistoryService {
   private readonly retentionMs: number;
 
   /** Assignable after construction: the app's logger only exists once the app is built. */
-  logger: HistoryLogger | undefined;
+  logger: Logger | undefined;
 
   /** One promise chain per user, so overlapping requests cannot interleave read-modify-write. */
   private readonly queues = new Map<string, Promise<void>>();

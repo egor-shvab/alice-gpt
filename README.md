@@ -20,6 +20,8 @@ Fill in the two values that have no default:
 - `GEMINI_API_KEY` — from Google AI Studio
 - `HISTORY_CLEAR_SECRET` — a long random string; it is the only thing protecting `POST /history/clear`
 
+One more is worth setting once the skill exists: `ALICE_SKILL_ID`. The webhook is public and Yandex does not sign its requests, so a matching skill id is the only thing that tells Alice apart from anyone else who finds the URL. Leave it unset while testing locally.
+
 Then:
 
 ```bash

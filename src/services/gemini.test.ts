@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { GenerateContentParameters, GenerateContentResponse } from "@google/genai";
-import { GeminiError, GeminiService, type GenerateContent } from "./gemini.ts";
-import type { Message } from "./history.ts";
+import type { Message } from "../types.ts";
+import { checkModelAvailable, GeminiError, GeminiService, type GenerateContent } from "./gemini.ts";
 
 /** The SDK response type has several getters; tests only care about a few fields. */
 function fakeResponse(partial: Record<string, unknown>): GenerateContentResponse {
@@ -188,6 +188,44 @@ describe("GeminiService", () => {
     const error = await expectFailure(makeService(generate).reply([], "Привет"));
 
     assert.equal((error as GeminiError).kind, "auth");
+  });
+
+  describe("checkModelAvailable", () => {
+    const respond = (status: number, body: string): typeof fetch =>
+      (async () => new Response(body, { status })) as unknown as typeof fetch;
+
+    it("passes when the model answers", async () => {
+      await checkModelAvailable("key", "gemini-test", 5000, respond(200, "{}"));
+    });
+
+    it("classifies a rejected key as auth, so startup can refuse to continue", async () => {
+      const error = await expectFailure(
+        checkModelAvailable("key", "gemini-test", 5000, respond(403, "PERMISSION_DENIED")),
+      );
+
+      assert.equal((error as GeminiError).kind, "auth");
+    });
+
+    it("classifies a retired model as model, which also never self-heals", async () => {
+      const error = await expectFailure(
+        checkModelAvailable("key", "gone", 5000, respond(404, "NOT_FOUND")),
+      );
+
+      assert.equal((error as GeminiError).kind, "model");
+    });
+
+    // Transient: the caller warns and starts anyway rather than refusing to boot.
+    it("classifies an unreachable API as unknown", async () => {
+      const unreachable = (async () => {
+        throw new TypeError("fetch failed");
+      }) as unknown as typeof fetch;
+
+      const error = await expectFailure(
+        checkModelAvailable("key", "gemini-test", 5000, unreachable),
+      );
+
+      assert.equal((error as GeminiError).kind, "unknown");
+    });
   });
 
   it("wraps a non-HTTP failure rather than leaking it", async () => {

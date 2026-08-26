@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Implemented and green: 83 tests across both routes, both services, config loading, and log hygiene; `npm run typecheck && npm test && npm run lint` passes with no network access and no real API key.
+Implemented and green: 116 tests across both routes, all three services, config loading, and log hygiene; `npm run typecheck && npm test && npm run lint` passes with no network access and no real API key.
 
 What is left happens outside the repository — provisioning a server, pointing a Yandex Dialogs skill at the webhook, and testing on a real device. [DEPLOY.md](DEPLOY.md) is the procedure, including the measured model-latency numbers and the region constraint on the Gemini API.
 
@@ -33,10 +33,12 @@ Two consequences worth knowing before editing:
 
 ```
 src/
+  types.ts                 # Message, Role, Logger — types shared across layers
   config/env.ts            # env parsing + validation, single source of config
   config/system-prompt.ts  # loads data/system-prompt.txt at startup, creates it if absent
-  routes/alice.ts          # POST /alice — the Alice webhook
+  routes/alice.ts          # POST /alice — the Alice webhook, transport only
   routes/history.ts        # POST /history/clear — secret-protected
+  services/dialog.ts       # the turn flow and everything the assistant says
   services/gemini.ts       # Gemini calls, typed failures, startup preflight
   services/history.ts      # all file I/O for conversation history
   schemas/alice.ts         # Zod schemas for Alice payloads, user id resolution
@@ -57,6 +59,10 @@ Tests sit next to their subject (`src/services/history.test.ts`), except `privac
 `buildApp(deps)` in `app.ts` returns a configured Fastify instance and binds no port; `server.ts` constructs the real services and calls `listen()`. Services are passed in as arguments rather than imported directly, so tests inject stubs instead of mocking modules — keep it that way. Choosing `node:test`, which has no module mocking, is what enforces it.
 
 ## Rules that shape the code
+
+**The route is transport; `services/dialog.ts` is behaviour.** `routes/alice.ts` does four things and no more: validate the payload, check the skill id, resolve the caller, and shape the reply for Alice — including the 1024-character speech cap, which is Alice's constraint. Everything the assistant *does* with a turn — phrase sets, greeting, help, exit, reset, the model call, the apology text — lives in `DialogService.handleTurn()`, which imports nothing from Fastify and knows nothing about Alice's JSON. The two follow different contracts (Yandex's payload format on one side, what we want Мимир to be on the other) and change for different reasons. It also means the conversation rules are tested directly, in `services/dialog.test.ts`, with no HTTP.
+
+`handleTurn` takes the request logger as an argument rather than holding one, so the service stays stateless and log lines stay correlated to the request.
 
 **File I/O is confined to `services/history.ts`.** Routes, the Gemini service, and everything else go through that service — they never touch `fs` directly. The service owns: reading a user's history, appending a user message, appending an assistant reply, clearing history, creating the file on first message, persisting after each change, and purging idle conversations.
 
@@ -83,23 +89,31 @@ Anything that lengthens replies or history trades directly against this budget.
 
 **Startup preflight** (`checkModelAvailable`) verifies the key and model and opens the TLS connection. Without it the first request after a restart pays ~1.3s of handshake and times out. It exits the process on an `auth` or `model` failure — those never self-heal — and only warns on anything transient.
 
+Preflight narrows that window but does not close it: measured against the live API, the first `generateContent` after a restart still took 2216ms and timed out, while the next took 779ms. Preflight issues a `GET` on the model resource, which evidently does not warm everything a generation needs. The cost is one spoken apology per deploy — the turn is not persisted, so nothing is corrupted. Closing it properly means making preflight issue a real (tiny) generation, which spends a token or two per restart; worth it only if restarts become frequent.
+
 **Gemini failures return HTTP 200 with a spoken apology**, never a 500 — Alice turns an HTTP error into a generic failure the user can't act on. History stays unchanged on failure. The apology is specific to the typed failure kind (timeout, blocked, empty).
 
 **Replies are capped at 1024 characters**, truncated at a sentence boundary. Alice rejects longer text outright.
 
 **The system prompt is data, not code.** It is read from the text file at `data/system-prompt.txt` (path configurable via env) at startup and held for the process lifetime; a restart picks up edits, and re-reading per request would add a filesystem hit to the latency budget for nothing. If the file is missing, the app creates it with a default template. Editing the prompt must never require a code change.
 
-**`/alice` is the only conversational route.** No `/chat` or other test endpoints — the route is the Alice webhook contract from the start, so pointing a skill at it requires no rework. Its flow: identify the user from the Alice payload → load history → append the user message → call Gemini with the full history → append the reply → return Alice-shaped JSON.
+**`/alice` is the only conversational route.** No `/chat` or other test endpoints — the route is the Alice webhook contract from the start, so pointing a skill at it requires no rework. Its flow: validate the payload → check the skill id → identify the user → hand the turn to `DialogService` (load history → call Gemini with the full history → persist the exchange as a pair) → return Alice-shaped JSON.
 
-**Some utterances never reach the model.** An empty command (skill launch) gets the greeting or the help text; «помощь» and «что ты умеешь» get help; «хватит» closes the session; reset phrases like «начни заново» clear history inline. The phrase sets live at the top of `routes/alice.ts` and are matched after normalization (lowercased, ё→е, punctuation stripped). Help and exit are also certification requirements for a published skill.
+**Some utterances never reach the model.** An empty command (skill launch) gets the greeting or the help text; «помощь» and «что ты умеешь» get help; «хватит» closes the session; reset phrases like «начни заново» clear history inline. The phrase sets live at the top of `services/dialog.ts` and are matched after normalization (lowercased, ё→е, punctuation stripped). Help and exit are also certification requirements for a published skill.
 
 **`POST /history/clear` exists alongside the spoken reset** because an HTTP route is unreachable from inside a voice session and a spoken phrase is unreachable from operations. It is guarded by a shared secret compared in constant time, checked before the body is parsed so an unauthorized caller learns nothing.
 
 **Conversation text and secrets are never logged**, at any level. Logs carry ids, latency, token counts, and error kinds. `privacy.test.ts` asserts this at trace level and will fail if a new log line leaks an utterance, a reply, or the admin secret.
 
+**Every turn logs one `info` line**, `"turn handled"`, carrying `outcome` (greeting, help, reset, exit, too_long, answer or apology), `failure` when it apologised, `geminiMs`, and `historyMessages`. That line is how you see the apology rate and the latency distribution in production; without it both are invisible at the default log level. `sessionId`, `messageId` and `userId` are bound to the request logger, because Fastify's `reqId` is a per-process counter that cannot be tied back to a real device session. Token counts stay at `debug` — cost detail, not an operational signal.
+
 **Idle conversations are deleted.** Files untouched for `HISTORY_RETENTION_DAYS` (default 30) are purged at startup and every 24 hours after. A skill serving Russian users stores personal data, so retention is a requirement, not housekeeping.
 
 **The user id is `session.user.user_id`, falling back to `session.application.application_id`** — the account id follows a signed-in user across devices but is absent when they aren't signed in; the device id is always present. It becomes the history filename, so it is sanitized first: ids matching `[A-Za-z0-9_-]{1,64}` pass through, anything else is hashed, because an opaque external string interpolated into a path is a traversal risk.
+
+**There is no catch-all identity.** When a payload carries no identifier at all, `resolveUserId` returns `null` and the turn is answered without memory — nothing is read, nothing is written. Do not reintroduce a fallback constant such as `"anonymous"`: it pools every unidentified caller into one history file, which hands one person's transcript to the next.
+
+**The webhook can be locked to one skill.** Yandex does not sign its requests, but it always sends `session.skill_id`. When `ALICE_SKILL_ID` is set, `/alice` answers 403 to anything carrying a different one, before touching history or the model — it is the only thing separating Alice from a stranger who found the URL. It is optional so that local `curl` testing keeps working; a deployment should set it.
 
 *Accepted limitation:* a user who signs in partway through jumps to a new id and appears to lose their history. Migrating between ids means tracking id pairs to prevent a rare, low-harm event. Documented, not built.
 
@@ -107,13 +121,17 @@ Anything that lengthens replies or history trades directly against this budget.
 
 **One process, one disk.** All state is local JSON files, so serverless and horizontal scaling are both off the table — a second instance would not see the first one's history. The per-user write serialization assumes this too. Read DEPLOY.md before changing anything about how the app is run.
 
+**Some things were considered and deliberately not built.** Retry on a Gemini failure: a call takes ~800ms against a 2.2s deadline, so a second attempt turns a slow answer into a guaranteed Alice timeout. A readiness endpoint beyond `/health`: there is no orchestrator or load balancer to consume it. An error hierarchy beyond `GeminiError`: Zod covers validation and Fastify covers HTTP, so anything more is a layer that only forwards. Rate limiting: the `ALICE_SKILL_ID` guard addresses the same exposure without adding global mutable state. Moving the history write off the response path: a 2KB write is sub-millisecond, and deferring it would risk losing writes at shutdown.
+
 ## Configuration
 
 All settings come from `.env` via `config/env.ts`, which parses and validates them once at startup and is the only module reading `process.env`. Invalid config exits at startup naming the bad variable — never a runtime 500 on someone's first request. `.env.example` documents every variable; keep the two in step.
 
-The set: `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_THINKING_BUDGET` (optional, normally unset), `GEMINI_TIMEOUT_MS` (2200), `GEMINI_MAX_OUTPUT_TOKENS` (250), `SYSTEM_PROMPT_PATH`, `CONVERSATIONS_DIR`, `MAX_HISTORY_MESSAGES` (20, and even, so trimming never splits an exchange), `HISTORY_RETENTION_DAYS` (30), `HISTORY_CLEAR_SECRET`, `PORT`, `LOG_LEVEL`, `NODE_ENV`.
+The set: `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_THINKING_BUDGET` (optional, normally unset), `GEMINI_TIMEOUT_MS` (2200), `GEMINI_MAX_OUTPUT_TOKENS` (250), `SYSTEM_PROMPT_PATH`, `CONVERSATIONS_DIR`, `MAX_HISTORY_MESSAGES` (20, and even, so trimming never splits an exchange), `HISTORY_RETENTION_DAYS` (30), `HISTORY_CLEAR_SECRET`, `ALICE_SKILL_ID` (optional), `PORT`, `LOG_LEVEL`, `NODE_ENV`.
 
 Only `GEMINI_API_KEY` and `HISTORY_CLEAR_SECRET` have no default; both are credentials.
+
+**A variable written empty is read as unset.** `loadEnv` drops blank values before parsing, so `FOO=` behaves the way it reads to a human. Without that, `z.coerce.number()` turns `""` into `0` — and an empty `GEMINI_THINKING_BUDGET` would send `thinkingConfig` to a flash-lite model, which rejects it with a 400 on *every* request. Preflight does not catch it, because preflight only checks that the model exists. A blank variable with a default now takes that default; a blank credential still fails at startup, naming itself.
 
 ## Style
 

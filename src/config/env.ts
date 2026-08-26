@@ -29,6 +29,11 @@ const EnvSchema = z.object({
   HISTORY_RETENTION_DAYS: z.coerce.number().int().positive().default(30),
 
   HISTORY_CLEAR_SECRET: z.string().min(1),
+
+  // Optional. When set, /alice rejects any request whose session.skill_id differs.
+  // Yandex does not sign its webhooks, so this is the only thing distinguishing
+  // Alice from anyone else who has found the URL.
+  ALICE_SKILL_ID: z.string().min(1).optional(),
 });
 
 export type Env = Readonly<z.infer<typeof EnvSchema>>;
@@ -38,7 +43,7 @@ export type Env = Readonly<z.infer<typeof EnvSchema>>;
  * so a misconfigured deploy dies at startup rather than on a user's first request.
  */
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
-  const result = EnvSchema.safeParse(source);
+  const result = EnvSchema.safeParse(withoutBlanks(source));
 
   if (!result.success) {
     const details = result.error.issues
@@ -48,4 +53,24 @@ export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
   }
 
   return Object.freeze(result.data);
+}
+
+/**
+ * Treats `FOO=` as "not set", the way a .env file reads to a human.
+ *
+ * Without this, a blank value survives as an empty string and `z.coerce.number()`
+ * turns it into 0 — so an empty GEMINI_THINKING_BUDGET would send thinkingConfig
+ * to a flash-lite model, which rejects it with a 400 on every single request.
+ * A blank variable that has a default now takes that default; a blank variable
+ * that is required still fails at startup, naming itself.
+ */
+function withoutBlanks(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const populated: NodeJS.ProcessEnv = {};
+
+  for (const [key, value] of Object.entries(source)) {
+    if (typeof value === "string" && value.trim().length === 0) continue;
+    populated[key] = value;
+  }
+
+  return populated;
 }

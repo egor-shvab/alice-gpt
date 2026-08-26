@@ -1,162 +1,71 @@
 import type { FastifyInstance } from "fastify";
 import { AliceRequestSchema, type AliceResponse, resolveUserId } from "../schemas/alice.ts";
-import type { ReplyGenerator } from "../services/gemini.ts";
-import { GeminiError } from "../services/gemini.ts";
-import type { HistoryService } from "../services/history.ts";
+import type { DialogService } from "../services/dialog.ts";
 
 /** Alice refuses a reply longer than this. */
 export const MAX_RESPONSE_CHARS = 1024;
 
-/** Spoken commands are short; anything longer is a mistake or abuse, so we never forward it. */
-export const MAX_COMMAND_CHARS = 1500;
-
-export const GREETING =
-  "Здравствуйте! Меня зовут Мимир. Спросите меня о чём угодно, и я постараюсь коротко ответить.";
-
-export const HELP_TEXT =
-  "Я Мимир. Отвечаю на любые вопросы и помню, о чём мы говорили. Просто спросите что-нибудь. " +
-  "Чтобы начать разговор с чистого листа, скажите «начни заново», а чтобы выйти — «хватит».";
-
-export const GOODBYE = "До свидания! Обращайтесь, если что-то понадобится.";
-
-export const RESET_CONFIRMATION = "Хорошо, я забыл наш разговор. О чём поговорим теперь?";
-
-export const TOO_LONG = "Вопрос слишком длинный. Попробуйте спросить короче.";
-
-const RESET_PHRASES = new Set([
-  "начни заново",
-  "начнем заново",
-  "начать заново",
-  "начни сначала",
-  "давай сначала",
-  "забудь все",
-  "забудь наш разговор",
-  "очисти историю",
-  "сбрось историю",
-  "сброс",
-  "новый разговор",
-]);
-
-const HELP_PHRASES = new Set([
-  "помощь",
-  "справка",
-  "что ты умеешь",
-  "что ты можешь",
-  "что ты умеешь делать",
-  "помоги",
-]);
-
-const EXIT_PHRASES = new Set([
-  "хватит",
-  "выход",
-  "выйти",
-  "стоп",
-  "закончить",
-  "до свидания",
-  "пока",
-]);
-
 export interface AliceRouteDeps {
-  history: HistoryService;
-  gemini: ReplyGenerator;
+  dialog: DialogService;
+  /** When configured, only Alice's own skill may call this route. */
+  skillId?: string | undefined;
 }
 
+/**
+ * The Alice webhook, and nothing else: parse the payload, identify the caller,
+ * hand the turn to the dialog service, and shape what comes back for Alice.
+ * What the assistant actually says lives in services/dialog.ts.
+ */
 export function registerAliceRoute(app: FastifyInstance, deps: AliceRouteDeps): void {
-  app.post("/alice", async (request): Promise<AliceResponse> => {
+  app.post("/alice", async (request, reply): Promise<AliceResponse | undefined> => {
     const parsed = AliceRequestSchema.safeParse(request.body);
     if (!parsed.success) throw parsed.error;
 
     const { session, request: aliceRequest, version } = parsed.data;
+
+    // Yandex does not sign its webhooks, so a matching skill id is the only
+    // evidence that a request came from our skill rather than from a stranger
+    // who found the URL. Checked before any history or model work happens.
+    if (deps.skillId !== undefined && session.skill_id !== deps.skillId) {
+      request.log.warn({ ip: request.ip }, "rejected webhook with an unexpected skill id");
+      reply.code(403).send({ error: "forbidden", message: "Unexpected skill id" });
+      return undefined;
+    }
+
     const userId = resolveUserId(session);
-    const command = (aliceRequest?.command ?? aliceRequest?.original_utterance ?? "").trim();
-    const normalized = normalizeCommand(command);
 
-    // Skill launch: Alice sends an empty command, and there is nothing to ask the model.
-    if (command.length === 0) {
-      return speak(session.new ? GREETING : HELP_TEXT, version);
-    }
+    // Ids only, never content: this ties every line of the turn back to a real
+    // device session, which Fastify's per-process reqId counter cannot do.
+    const log = request.log.child({
+      sessionId: session.session_id,
+      messageId: session.message_id,
+      userId,
+    });
 
-    if (EXIT_PHRASES.has(normalized)) {
-      return speak(GOODBYE, version, true);
-    }
+    const result = await deps.dialog.handleTurn(
+      {
+        userId,
+        command: aliceRequest?.command ?? aliceRequest?.original_utterance ?? "",
+        isNewSession: session.new ?? false,
+      },
+      log,
+    );
 
-    if (HELP_PHRASES.has(normalized)) {
-      return speak(HELP_TEXT, version);
-    }
+    log.info(
+      {
+        outcome: result.outcome,
+        failure: result.failure,
+        geminiMs: result.geminiMs,
+        historyMessages: result.historyMessages,
+      },
+      "turn handled",
+    );
 
-    if (RESET_PHRASES.has(normalized)) {
-      try {
-        await deps.history.clear(userId);
-      } catch (error) {
-        request.log.warn({ err: error, userId }, "could not clear history");
-      }
-      return speak(RESET_CONFIRMATION, version);
-    }
-
-    if (command.length > MAX_COMMAND_CHARS) {
-      return speak(TOO_LONG, version);
-    }
-
-    // A history we cannot read costs context; it should not cost the user an answer.
-    let history: Awaited<ReturnType<HistoryService["get"]>> = [];
-    try {
-      history = await deps.history.get(userId);
-    } catch (error) {
-      request.log.warn({ err: error, userId }, "could not read history; answering without context");
-    }
-
-    let answer: string;
-    try {
-      answer = await deps.gemini.reply(history, command);
-    } catch (error) {
-      request.log.warn({ err: error, userId }, "gemini call failed");
-      // Always HTTP 200: Alice turns an error status into an unhelpful generic failure.
-      return speak(apologyFor(error), version);
-    }
-
-    try {
-      await deps.history.addExchange(userId, command, answer);
-    } catch (error) {
-      // Losing the transcript is better than withholding an answer we already have.
-      request.log.warn({ err: error, userId }, "could not persist exchange");
-    }
-
-    return speak(answer, version);
+    return {
+      response: { text: truncateForSpeech(result.text), end_session: result.endSession },
+      version,
+    };
   });
-}
-
-function speak(text: string, version: string, endSession = false): AliceResponse {
-  return {
-    response: { text: truncateForSpeech(text), end_session: endSession },
-    version,
-  };
-}
-
-function apologyFor(error: unknown): string {
-  if (!(error instanceof GeminiError)) {
-    return "Извините, сейчас я не могу ответить. Попробуйте, пожалуйста, чуть позже.";
-  }
-
-  switch (error.kind) {
-    case "timeout":
-      return "Я задумался и не успел ответить. Повторите, пожалуйста, вопрос.";
-    case "blocked":
-      return "Извините, эту тему я обсуждать не могу. Спросите меня о чём-нибудь другом.";
-    case "empty":
-      return "У меня не получилось ответить. Попробуйте спросить по-другому.";
-    default:
-      return "Извините, сейчас я не могу ответить. Попробуйте, пожалуйста, чуть позже.";
-  }
-}
-
-/** Lowercases, folds ё to е, and strips punctuation so phrase matching is forgiving. */
-export function normalizeCommand(command: string): string {
-  return command
-    .toLowerCase()
-    .replace(/ё/g, "е")
-    .replace(/[^\p{L}\p{N}\s]/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 /** Keeps a reply inside Alice's limit, preferring to end on a finished sentence. */

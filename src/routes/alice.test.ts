@@ -1,17 +1,10 @@
 import assert from "node:assert/strict";
+import { readdir } from "node:fs/promises";
 import { describe, it } from "node:test";
+import { GOODBYE, GREETING, HELP_TEXT, RESET_CONFIRMATION, TOO_LONG } from "../services/dialog.ts";
 import { GeminiError } from "../services/gemini.ts";
-import { aliceRequest, buildTestApp, stubGemini } from "../test-helpers.ts";
-import {
-  GOODBYE,
-  GREETING,
-  HELP_TEXT,
-  MAX_RESPONSE_CHARS,
-  normalizeCommand,
-  RESET_CONFIRMATION,
-  TOO_LONG,
-  truncateForSpeech,
-} from "./alice.ts";
+import { aliceRequest, buildTestApp, stubGemini, testEnv } from "../test-helpers.ts";
+import { MAX_RESPONSE_CHARS, truncateForSpeech } from "./alice.ts";
 
 function post(app: Awaited<ReturnType<typeof buildTestApp>>["app"], payload: unknown) {
   return app.inject({ method: "POST", url: "/alice", payload: payload as object });
@@ -274,6 +267,116 @@ describe("POST /alice", () => {
     await cleanup();
   });
 
+  describe("a caller Alice did not identify", () => {
+    // There is no shared "anonymous" bucket: pooling every unidentified caller
+    // into one file would hand one person's transcript to the next.
+    function unidentified(command: string) {
+      return { session: { session_id: undefined }, request: { command }, version: "1.0" };
+    }
+
+    it("still gets an answer, just without memory", async () => {
+      const { app, dir, cleanup } = await buildTestApp({ gemini: stubGemini("Ответ.") });
+
+      const response = await post(app, unidentified("Привет"));
+
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.json().response.text, "Ответ.");
+      assert.deepEqual(await readdir(dir), [], "an unidentified turn must write no history");
+      await cleanup();
+    });
+
+    it("cannot see what another unidentified caller said", async () => {
+      const gemini = stubGemini("Ответ.");
+      const { app, cleanup } = await buildTestApp({ gemini });
+
+      await post(app, unidentified("Меня зовут Егор"));
+      await post(app, unidentified("Как меня зовут?"));
+
+      assert.deepEqual(gemini.calls[1]?.history, []);
+      await cleanup();
+    });
+  });
+
+  describe("when ALICE_SKILL_ID is configured", () => {
+    const env = testEnv({ ALICE_SKILL_ID: "skill-1" });
+
+    it("accepts the skill it was configured for", async () => {
+      const { app, cleanup } = await buildTestApp({ env, gemini: stubGemini("Ответ.") });
+
+      const response = await post(app, aliceRequest("Привет"));
+
+      assert.equal(response.statusCode, 200);
+      await cleanup();
+    });
+
+    it("turns away a request carrying someone else's skill id", async () => {
+      const gemini = stubGemini("не должно вызываться");
+      const { app, cleanup } = await buildTestApp({ env, gemini });
+      const payload = aliceRequest("Привет");
+      (payload.session as Record<string, unknown>).skill_id = "someone-else";
+
+      const response = await post(app, payload);
+
+      assert.equal(response.statusCode, 403);
+      assert.equal(response.json().error, "forbidden");
+      assert.equal(gemini.calls.length, 0, "an unauthorised call must not reach the model");
+      await cleanup();
+    });
+
+    it("turns away a request with no skill id at all", async () => {
+      const { app, cleanup } = await buildTestApp({ env });
+      const payload = aliceRequest("Привет");
+      (payload.session as Record<string, unknown>).skill_id = undefined;
+
+      assert.equal((await post(app, payload)).statusCode, 403);
+      await cleanup();
+    });
+  });
+
+  it("checks no skill id when none is configured, so local testing still works", async () => {
+    const { app, cleanup } = await buildTestApp({ gemini: stubGemini("Ответ.") });
+    const payload = aliceRequest("Привет");
+    (payload.session as Record<string, unknown>).skill_id = "anything-at-all";
+
+    assert.equal((await post(app, payload)).statusCode, 200);
+    await cleanup();
+  });
+
+  /**
+   * The route reads history early and writes it several hundred milliseconds
+   * later, once the model has answered. That is only safe because addExchange()
+   * re-reads inside the per-user write queue — this pins that invariant down.
+   */
+  it("loses nothing when two turns from one user overlap", async () => {
+    const { app, history, cleanup } = await buildTestApp({
+      gemini: stubGemini(async (_history, message) => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return `Ответ на «${message}».`;
+      }),
+    });
+
+    const responses = await Promise.all([
+      post(app, aliceRequest("Первый", { userId: "user-42" })),
+      post(app, aliceRequest("Второй", { userId: "user-42" })),
+    ]);
+
+    assert.deepEqual(
+      responses.map((r) => r.statusCode),
+      [200, 200],
+    );
+
+    const stored = await history.get("user-42");
+    assert.equal(stored.length, 4, "both exchanges must survive");
+    assert.deepEqual(
+      stored
+        .filter((m) => m.role === "user")
+        .map((m) => m.content)
+        .sort(),
+      ["второй", "первый"],
+    );
+    await cleanup();
+  });
+
   it("accepts unknown fields that Yandex may add later", async () => {
     const { app, cleanup } = await buildTestApp();
     const payload = aliceRequest("Привет") as Record<string, unknown>;
@@ -283,13 +386,6 @@ describe("POST /alice", () => {
 
     assert.equal(response.statusCode, 200);
     await cleanup();
-  });
-});
-
-describe("normalizeCommand", () => {
-  it("folds case, ё and punctuation", () => {
-    assert.equal(normalizeCommand("Забудь ВСЁ!!!"), "забудь все");
-    assert.equal(normalizeCommand("  начни   заново  "), "начни заново");
   });
 });
 
