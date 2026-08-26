@@ -47,7 +47,8 @@ export interface GeminiServiceOptions {
 const BLOCKING_FINISH_REASONS = new Set(["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"]);
 
 export interface ReplyGenerator {
-  reply(history: Message[], userMessage: string): Promise<string>;
+  /** `timeoutMs` overrides the configured deadline when the turn has less budget left. */
+  reply(history: Message[], userMessage: string, timeoutMs?: number): Promise<string>;
 }
 
 export class GeminiService implements ReplyGenerator {
@@ -78,18 +79,76 @@ export class GeminiService implements ReplyGenerator {
   }
 
   /** Sends the whole conversation and returns the reply text. Throws only GeminiError. */
-  async reply(history: Message[], userMessage: string): Promise<string> {
+  async reply(history: Message[], userMessage: string, budgetMs?: number): Promise<string> {
     const contents = [...history, { role: "user" as const, content: userMessage }].map(toContent);
+    const startedAt = Date.now();
 
+    // What the turn has left can only shorten this call's deadline, never extend it.
+    const timeoutMs = budgetMs === undefined ? this.timeoutMs : Math.min(this.timeoutMs, budgetMs);
+
+    const response = await this.call(contents, this.maxOutputTokens, timeoutMs);
+    const latencyMs = Date.now() - startedAt;
+
+    const blockReason = response.promptFeedback?.blockReason;
+    if (blockReason) {
+      throw new GeminiError("blocked", `Gemini blocked the prompt: ${blockReason}`);
+    }
+
+    const finishReason = String(response.candidates?.[0]?.finishReason ?? "");
+    if (BLOCKING_FINISH_REASONS.has(finishReason)) {
+      throw new GeminiError("blocked", `Gemini refused to answer: ${finishReason}`);
+    }
+
+    const text = response.text?.trim();
+
+    this.logger?.debug(
+      {
+        latencyMs,
+        finishReason,
+        promptTokens: response.usageMetadata?.promptTokenCount,
+        responseTokens: response.usageMetadata?.candidatesTokenCount,
+        historyMessages: history.length,
+      },
+      "gemini call finished",
+    );
+
+    if (!text) {
+      throw new GeminiError("empty", `Gemini returned no text (finishReason: ${finishReason})`);
+    }
+
+    return text;
+  }
+
+  /**
+   * Startup check: confirms the key and model are usable and warms the connection,
+   * so the first real question does not pay for the handshake — cold-start latency
+   * alone can exceed Alice's timeout.
+   *
+   * It issues a real (tiny) generation rather than reading model metadata, and it
+   * goes through the same client the real calls use. A metadata read over a
+   * separate transport left the first `generateContent` after a restart measurably
+   * cold: 2216ms and a timeout, against 779ms for the very next one.
+   */
+  async warmUp(timeoutMs: number = WARMUP_TIMEOUT_MS): Promise<void> {
+    // The answer is irrelevant. Even an empty one, or one cut off by the token cap,
+    // proves what preflight is actually asking: key, model and connection all work.
+    await this.call([{ role: "user", parts: [{ text: "ping" }] }], WARMUP_MAX_TOKENS, timeoutMs);
+  }
+
+  /** One request against a hard deadline. Every failure leaves here as a GeminiError. */
+  private async call(
+    contents: Content[],
+    maxOutputTokens: number,
+    timeoutMs: number,
+  ): Promise<GenerateContentResponse> {
     const controller = new AbortController();
     let timer: NodeJS.Timeout | undefined;
-    const startedAt = Date.now();
 
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new GeminiError("timeout", `Gemini did not answer within ${this.timeoutMs}ms`));
-      }, this.timeoutMs);
+        reject(new GeminiError("timeout", `Gemini did not answer within ${timeoutMs}ms`));
+      }, timeoutMs);
     });
 
     const request = this.generate({
@@ -97,7 +156,7 @@ export class GeminiService implements ReplyGenerator {
       contents,
       config: {
         systemInstruction: this.systemPrompt,
-        maxOutputTokens: this.maxOutputTokens,
+        maxOutputTokens,
         abortSignal: controller.signal,
         // Omitted unless configured: flash-lite models reject the field with a 400,
         // and they do not reason before answering anyway.
@@ -111,80 +170,18 @@ export class GeminiService implements ReplyGenerator {
     request.catch(() => undefined);
 
     try {
-      const response = await Promise.race([request, deadline]);
-      const latencyMs = Date.now() - startedAt;
-
-      const blockReason = response.promptFeedback?.blockReason;
-      if (blockReason) {
-        throw new GeminiError("blocked", `Gemini blocked the prompt: ${blockReason}`);
-      }
-
-      const finishReason = String(response.candidates?.[0]?.finishReason ?? "");
-      if (BLOCKING_FINISH_REASONS.has(finishReason)) {
-        throw new GeminiError("blocked", `Gemini refused to answer: ${finishReason}`);
-      }
-
-      const text = response.text?.trim();
-
-      this.logger?.debug(
-        {
-          latencyMs,
-          finishReason,
-          promptTokens: response.usageMetadata?.promptTokenCount,
-          responseTokens: response.usageMetadata?.candidatesTokenCount,
-          historyMessages: history.length,
-        },
-        "gemini call finished",
-      );
-
-      if (!text) {
-        throw new GeminiError("empty", `Gemini returned no text (finishReason: ${finishReason})`);
-      }
-
-      return text;
+      return await Promise.race([request, deadline]);
     } catch (error) {
-      throw toGeminiError(error, controller.signal.aborted, this.timeoutMs);
+      throw toGeminiError(error, controller.signal.aborted, timeoutMs);
     } finally {
       clearTimeout(timer);
     }
   }
 }
 
-const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
-
-/**
- * Startup check: confirms the key and model are usable, and — just as importantly —
- * opens the TLS connection so the first real question does not pay for the
- * handshake. Cold-start latency alone can exceed Alice's timeout.
- *
- * `fetchImpl` exists so the classification below can be tested without a network
- * or a key, like the rest of the suite.
- */
-export async function checkModelAvailable(
-  apiKey: string,
-  model: string,
-  timeoutMs = 5000,
-  fetchImpl: typeof fetch = fetch,
-): Promise<void> {
-  let response: Response;
-  try {
-    response = await fetchImpl(`${API_BASE}/models/${encodeURIComponent(model)}`, {
-      headers: { "x-goog-api-key": apiKey },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (error) {
-    throw new GeminiError("unknown", `Could not reach Gemini: ${String(error)}`, { cause: error });
-  }
-
-  if (response.ok) return;
-
-  const body = await response.text().catch(() => "");
-  throw toGeminiError(
-    Object.assign(new Error(body || response.statusText), { status: response.status }),
-    false,
-    timeoutMs,
-  );
-}
+/** Startup is not latency-critical, so preflight gets a far longer deadline than a turn. */
+const WARMUP_TIMEOUT_MS = 5000;
+const WARMUP_MAX_TOKENS = 8;
 
 /** Storage speaks user/assistant; the API speaks user/model. Translate at this boundary only. */
 function toContent(message: Message): Content {

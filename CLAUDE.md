@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Implemented and green: 116 tests across both routes, all three services, config loading, and log hygiene; `npm run typecheck && npm test && npm run lint` passes with no network access and no real API key.
+Implemented and green: 131 tests across both routes, all three services, config loading, and log hygiene; `npm run typecheck && npm test && npm run lint` passes with no network access and no real API key.
 
 What is left happens outside the repository — provisioning a server, pointing a Yandex Dialogs skill at the webhook, and testing on a real device. [DEPLOY.md](DEPLOY.md) is the procedure, including the measured model-latency numbers and the region constraint on the Gemini API.
 
@@ -81,7 +81,7 @@ Tests sit next to their subject (`src/services/history.test.ts`), except `privac
 - **A flash-lite model** (`gemini-3.5-flash-lite`, measured ~750–870 ms). Do not switch models casually — measure first. Model names get retired (`gemini-2.5-flash` now 404s for new keys), and **"thinking" models are unusable here**: reasoning tokens are drawn from `maxOutputTokens`, so at 250 tokens the model spends ~237 thinking and emits a truncated fragment.
 - **`thinkingConfig` is omitted unless `GEMINI_THINKING_BUDGET` is set** — flash-lite models reject the field with a 400.
 - **`maxOutputTokens` ≈ 250** plus a system prompt demanding two-to-three spoken sentences. This is not only a latency trick: users cannot skim speech, so the constraint that makes the skill fast also makes it better to use.
-- **A ~2.2s deadline** on the call, with a spoken apology on timeout.
+- **Two deadlines that compose.** `GEMINI_TIMEOUT_MS` (2200) caps one model call; `TURN_DEADLINE_MS` (2600) caps the whole turn. History loads *before* the model timer starts, so without the second one a slow disk could push us past Alice's cutoff — and then she speaks for us with a generic failure instead of Мимир apologising. The model gets whichever is smaller, and if the budget is already spent it is not called at all.
 
 Anything that lengthens replies or history trades directly against this budget.
 
@@ -89,9 +89,15 @@ Anything that lengthens replies or history trades directly against this budget.
 
 **Startup preflight** (`checkModelAvailable`) verifies the key and model and opens the TLS connection. Without it the first request after a restart pays ~1.3s of handshake and times out. It exits the process on an `auth` or `model` failure — those never self-heal — and only warns on anything transient.
 
-Preflight narrows that window but does not close it: measured against the live API, the first `generateContent` after a restart still took 2216ms and timed out, while the next took 779ms. Preflight issues a `GET` on the model resource, which evidently does not warm everything a generation needs. The cost is one spoken apology per deploy — the turn is not persisted, so nothing is corrupted. Closing it properly means making preflight issue a real (tiny) generation, which spends a token or two per restart; worth it only if restarts become frequent.
+Preflight issues a **real, tiny generation through the same client the real calls use** — not a metadata read. That distinction is load-bearing: a `GET` on the model resource over a separate transport left the first `generateContent` after a restart measurably cold, at 2216ms and a timeout, against 779ms for the very next call. It costs a few tokens per restart and spares the first user after every deploy an apology. `warmUp()` treats an empty answer or one cut off by the token cap as success: the question it asks is whether the key, the model and the connection work, not whether the model said anything useful.
 
 **Gemini failures return HTTP 200 with a spoken apology**, never a 500 — Alice turns an HTTP error into a generic failure the user can't act on. History stays unchanged on failure. The apology is specific to the typed failure kind (timeout, blocked, empty).
+
+**The apology escalates across a streak, and the streak lives in Alice's `session_state`.** Hearing the identical sentence three times running is what makes a voice assistant feel dead, so the second failure acknowledges the repeat and the third admits to a malfunction. The microphone stays open at every level: the person decides when to give up, not us.
+
+The counter is round-tripped through Alice rather than held in a `Map`, which keeps `DialogService` stateless — nothing to evict, nothing to race, it survives a restart, and it resets by itself when the conversation does. `state` is therefore parsed as `unknown` and read through `resolveFailureStreak`, which falls back to zero for anything unexpected: it is data we echoed ourselves, and it must never cost a user their answer.
+
+**A refused topic never counts towards the streak.** `blocked` means the model worked as intended and the user asked something Мимир will not discuss; telling them "у меня неполадки" would be a lie. Only genuine breakage escalates, and a single successful answer resets the count.
 
 **Replies are capped at 1024 characters**, truncated at a sentence boundary. Alice rejects longer text outright.
 
@@ -127,7 +133,7 @@ Preflight narrows that window but does not close it: measured against the live A
 
 All settings come from `.env` via `config/env.ts`, which parses and validates them once at startup and is the only module reading `process.env`. Invalid config exits at startup naming the bad variable — never a runtime 500 on someone's first request. `.env.example` documents every variable; keep the two in step.
 
-The set: `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_THINKING_BUDGET` (optional, normally unset), `GEMINI_TIMEOUT_MS` (2200), `GEMINI_MAX_OUTPUT_TOKENS` (250), `SYSTEM_PROMPT_PATH`, `CONVERSATIONS_DIR`, `MAX_HISTORY_MESSAGES` (20, and even, so trimming never splits an exchange), `HISTORY_RETENTION_DAYS` (30), `HISTORY_CLEAR_SECRET`, `ALICE_SKILL_ID` (optional), `PORT`, `LOG_LEVEL`, `NODE_ENV`.
+The set: `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_THINKING_BUDGET` (optional, normally unset), `GEMINI_TIMEOUT_MS` (2200), `GEMINI_MAX_OUTPUT_TOKENS` (250), `SYSTEM_PROMPT_PATH`, `CONVERSATIONS_DIR`, `MAX_HISTORY_MESSAGES` (20, and even, so trimming never splits an exchange), `HISTORY_RETENTION_DAYS` (30), `HISTORY_CLEAR_SECRET`, `ALICE_SKILL_ID` (optional), `TURN_DEADLINE_MS` (2600), `PORT`, `LOG_LEVEL`, `NODE_ENV`.
 
 Only `GEMINI_API_KEY` and `HISTORY_CLEAR_SECRET` have no default; both are credentials.
 

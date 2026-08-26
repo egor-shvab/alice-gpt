@@ -19,9 +19,58 @@ describe("POST /alice", () => {
     assert.equal(response.statusCode, 200);
     assert.deepEqual(response.json(), {
       response: { text: "Москва — столица России.", end_session: false },
+      session_state: { failures: 0 },
       version: "1.0",
     });
     await cleanup();
+  });
+
+  describe("session state", () => {
+    it("reports a failure streak back to Alice, who returns it next turn", async () => {
+      const { app, cleanup } = await buildTestApp({
+        gemini: stubGemini(async () => {
+          throw new GeminiError("timeout", "too slow");
+        }),
+      });
+
+      const first = await post(app, aliceRequest("Вопрос"));
+      assert.deepEqual(first.json().session_state, { failures: 1 });
+
+      // Alice echoes state back verbatim; simulate that for the second turn.
+      const payload = aliceRequest("Вопрос");
+      payload.state = { session: { failures: 1 } };
+      const second = await post(app, payload);
+
+      assert.deepEqual(second.json().session_state, { failures: 2 });
+      assert.notEqual(
+        second.json().response.text,
+        first.json().response.text,
+        "the second apology must not repeat the first word for word",
+      );
+      await cleanup();
+    });
+
+    it("starts from zero when Alice sends no state", async () => {
+      const { app, cleanup } = await buildTestApp({ gemini: stubGemini("Ответ.") });
+
+      const response = await post(app, aliceRequest("Привет"));
+
+      assert.deepEqual(response.json().session_state, { failures: 0 });
+      await cleanup();
+    });
+
+    // A client that drops the field just leaves the counter at zero.
+    it("ignores a malformed state instead of rejecting the request", async () => {
+      const { app, cleanup } = await buildTestApp({ gemini: stubGemini("Ответ.") });
+      const payload = aliceRequest("Привет");
+      payload.state = { session: { failures: "не число" } };
+
+      const response = await post(app, payload);
+
+      assert.equal(response.statusCode, 200);
+      assert.deepEqual(response.json().session_state, { failures: 0 });
+      await cleanup();
+    });
   });
 
   it("greets on launch without calling the model", async () => {

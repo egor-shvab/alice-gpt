@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { GenerateContentParameters, GenerateContentResponse } from "@google/genai";
 import type { Message } from "../types.ts";
-import { checkModelAvailable, GeminiError, GeminiService, type GenerateContent } from "./gemini.ts";
+import { GeminiError, GeminiService, type GenerateContent } from "./gemini.ts";
 
 /** The SDK response type has several getters; tests only care about a few fields. */
 function fakeResponse(partial: Record<string, unknown>): GenerateContentResponse {
@@ -190,17 +190,43 @@ describe("GeminiService", () => {
     assert.equal((error as GeminiError).kind, "auth");
   });
 
-  describe("checkModelAvailable", () => {
-    const respond = (status: number, body: string): typeof fetch =>
-      (async () => new Response(body, { status })) as unknown as typeof fetch;
+  describe("warmUp", () => {
+    const rejectWith = (error: unknown): GenerateContent => {
+      return async () => {
+        throw error;
+      };
+    };
 
-    it("passes when the model answers", async () => {
-      await checkModelAvailable("key", "gemini-test", 5000, respond(200, "{}"));
+    it("issues a real generation through the same client the real calls use", async () => {
+      const { calls, generate } = capturing();
+
+      await makeService(generate).warmUp();
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]?.model, "gemini-test");
+      // A metadata read over a separate transport did not warm this path.
+      assert.deepEqual(calls[0]?.contents, [{ role: "user", parts: [{ text: "ping" }] }]);
+    });
+
+    // The point is that the call round-tripped, not that the model said anything.
+    it("treats an answer cut off by the token cap as success", async () => {
+      const generate: GenerateContent = async () =>
+        fakeResponse({ candidates: [{ finishReason: "MAX_TOKENS" }], text: "" });
+
+      await makeService(generate).warmUp();
+    });
+
+    it("treats an empty answer as success too", async () => {
+      const generate: GenerateContent = async () => fakeResponse({ text: "" });
+
+      await makeService(generate).warmUp();
     });
 
     it("classifies a rejected key as auth, so startup can refuse to continue", async () => {
       const error = await expectFailure(
-        checkModelAvailable("key", "gemini-test", 5000, respond(403, "PERMISSION_DENIED")),
+        makeService(
+          rejectWith(Object.assign(new Error("PERMISSION_DENIED"), { status: 403 })),
+        ).warmUp(),
       );
 
       assert.equal((error as GeminiError).kind, "auth");
@@ -208,7 +234,7 @@ describe("GeminiService", () => {
 
     it("classifies a retired model as model, which also never self-heals", async () => {
       const error = await expectFailure(
-        checkModelAvailable("key", "gone", 5000, respond(404, "NOT_FOUND")),
+        makeService(rejectWith(Object.assign(new Error("NOT_FOUND"), { status: 404 }))).warmUp(),
       );
 
       assert.equal((error as GeminiError).kind, "model");
@@ -216,15 +242,19 @@ describe("GeminiService", () => {
 
     // Transient: the caller warns and starts anyway rather than refusing to boot.
     it("classifies an unreachable API as unknown", async () => {
-      const unreachable = (async () => {
-        throw new TypeError("fetch failed");
-      }) as unknown as typeof fetch;
-
       const error = await expectFailure(
-        checkModelAvailable("key", "gemini-test", 5000, unreachable),
+        makeService(rejectWith(new TypeError("fetch failed"))).warmUp(),
       );
 
       assert.equal((error as GeminiError).kind, "unknown");
+    });
+
+    it("gives up at its own deadline rather than hanging the boot", async () => {
+      const generate: GenerateContent = () => new Promise(() => {});
+
+      const error = await expectFailure(makeService(generate).warmUp(25));
+
+      assert.equal((error as GeminiError).kind, "timeout");
     });
   });
 

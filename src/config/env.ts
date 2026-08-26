@@ -15,6 +15,10 @@ const EnvSchema = z.object({
   GEMINI_THINKING_BUDGET: z.coerce.number().int().min(-1).optional(),
   // Alice abandons the webhook at ~3s; this leaves room for network and our own work.
   GEMINI_TIMEOUT_MS: z.coerce.number().int().positive().default(2200),
+  // The budget for a whole turn, not just the model call: reading history happens
+  // before the model timer starts, so on a slow disk the two could otherwise add up
+  // past Alice's cutoff. The model gets whichever of the two is smaller.
+  TURN_DEADLINE_MS: z.coerce.number().int().positive().default(2600),
   GEMINI_MAX_OUTPUT_TOKENS: z.coerce.number().int().positive().default(250),
 
   SYSTEM_PROMPT_PATH: z.string().min(1).default("./data/system-prompt.txt"),

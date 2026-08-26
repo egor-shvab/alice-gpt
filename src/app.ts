@@ -62,7 +62,11 @@ export function buildApp(deps: AppDeps): FastifyInstance {
 
   const dialog = new DialogService({ history: deps.history, gemini: deps.gemini });
 
-  registerAliceRoute(app, { dialog, skillId: deps.env.ALICE_SKILL_ID });
+  registerAliceRoute(app, {
+    dialog,
+    turnDeadlineMs: deps.env.TURN_DEADLINE_MS,
+    skillId: deps.env.ALICE_SKILL_ID,
+  });
   registerHistoryRoutes(app, {
     history: deps.history,
     clearSecret: deps.env.HISTORY_CLEAR_SECRET,

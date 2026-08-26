@@ -24,6 +24,11 @@ export const AliceRequestSchema = z.looseObject({
       original_utterance: z.string().optional(),
     })
     .optional(),
+  // Alice round-trips whatever we put in `session_state`, so per-session state can
+  // live here instead of in process memory: nothing to evict, nothing to race, and
+  // it resets by itself when the conversation does. Left entirely unvalidated and
+  // read through resolveFailureStreak — see there for why.
+  state: z.unknown().optional(),
   version: z.string().default("1.0"),
 });
 
@@ -35,6 +40,8 @@ export interface AliceResponse {
     text: string;
     end_session: boolean;
   };
+  /** Handed back to us on the next turn of this session. Never holds anything personal. */
+  session_state: { failures: number };
   version: string;
 }
 
@@ -56,4 +63,19 @@ export function resolveUserId(session: AliceSession): string | null {
     session.session_id ??
     null
   );
+}
+
+/**
+ * Reads back the failure streak we ourselves put in `session_state` last turn.
+ *
+ * Anything unexpected — absent, a string, a negative, a client that dropped the
+ * field — means "start from zero", never a rejected request. This is round-tripped
+ * data we do not control, and it must never cost the user their answer: the streak
+ * only changes the wording of an apology.
+ */
+export function resolveFailureStreak(state: unknown): number {
+  const session = (state as { session?: unknown } | null | undefined)?.session;
+  const failures = (session as { failures?: unknown } | null | undefined)?.failures;
+
+  return typeof failures === "number" && Number.isInteger(failures) && failures >= 0 ? failures : 0;
 }

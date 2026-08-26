@@ -1,5 +1,10 @@
 import type { FastifyInstance } from "fastify";
-import { AliceRequestSchema, type AliceResponse, resolveUserId } from "../schemas/alice.ts";
+import {
+  AliceRequestSchema,
+  type AliceResponse,
+  resolveFailureStreak,
+  resolveUserId,
+} from "../schemas/alice.ts";
 import type { DialogService } from "../services/dialog.ts";
 
 /** Alice refuses a reply longer than this. */
@@ -7,6 +12,8 @@ export const MAX_RESPONSE_CHARS = 1024;
 
 export interface AliceRouteDeps {
   dialog: DialogService;
+  /** How long a whole turn may take before Alice gives up on us. */
+  turnDeadlineMs: number;
   /** When configured, only Alice's own skill may call this route. */
   skillId?: string | undefined;
 }
@@ -18,6 +25,8 @@ export interface AliceRouteDeps {
  */
 export function registerAliceRoute(app: FastifyInstance, deps: AliceRouteDeps): void {
   app.post("/alice", async (request, reply): Promise<AliceResponse | undefined> => {
+    const deadlineAt = Date.now() + deps.turnDeadlineMs;
+
     const parsed = AliceRequestSchema.safeParse(request.body);
     if (!parsed.success) throw parsed.error;
 
@@ -47,6 +56,8 @@ export function registerAliceRoute(app: FastifyInstance, deps: AliceRouteDeps): 
         userId,
         command: aliceRequest?.command ?? aliceRequest?.original_utterance ?? "",
         isNewSession: session.new ?? false,
+        deadlineAt,
+        consecutiveFailures: resolveFailureStreak(parsed.data.state),
       },
       log,
     );
@@ -63,6 +74,9 @@ export function registerAliceRoute(app: FastifyInstance, deps: AliceRouteDeps): 
 
     return {
       response: { text: truncateForSpeech(result.text), end_session: result.endSession },
+      // Alice hands this back on the next turn, which is what lets the apology
+      // escalate without us keeping any per-session state in memory.
+      session_state: { failures: result.consecutiveFailures },
       version,
     };
   });

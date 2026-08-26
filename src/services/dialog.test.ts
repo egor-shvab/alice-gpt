@@ -34,11 +34,21 @@ async function makeDialog(gemini: GeminiStub = stubGemini("Ответ модел
   return { dialog: new DialogService({ history, gemini }), gemini };
 }
 
-function turn(command: string, options: { userId?: string | null; isNewSession?: boolean } = {}) {
+function turn(
+  command: string,
+  options: {
+    userId?: string | null;
+    isNewSession?: boolean;
+    budgetMs?: number;
+    failures?: number;
+  } = {},
+) {
   return {
     userId: options.userId === undefined ? "user-42" : options.userId,
     command,
     isNewSession: options.isNewSession ?? false,
+    deadlineAt: Date.now() + (options.budgetMs ?? 2600),
+    consecutiveFailures: options.failures ?? 0,
   };
 }
 
@@ -180,6 +190,128 @@ describe("DialogService", () => {
       await dialog.handleTurn(turn("Вопрос"), silent);
 
       assert.deepEqual(await history.get("user-42"), []);
+    });
+  });
+
+  /**
+   * History loads before the model timer starts, so a slow disk could otherwise push
+   * the turn past Alice's cutoff — and then she speaks instead of us.
+   */
+  describe("the turn budget", () => {
+    it("shortens the model's deadline to what is left of the turn", async () => {
+      let given: number | undefined;
+      const gemini = stubGemini("Ответ.");
+      gemini.reply = async (_history, _message, budgetMs) => {
+        given = budgetMs;
+        return "Ответ.";
+      };
+      const { dialog } = await makeDialog(gemini);
+
+      await dialog.handleTurn(turn("Вопрос", { budgetMs: 900 }), silent);
+
+      assert.ok(given !== undefined, "the model should be told how much time is left");
+      assert.ok(given <= 900 && given > 700, `expected roughly 900ms, got ${given}`);
+    });
+
+    it("skips the model entirely when the budget is already spent", async () => {
+      const gemini = stubGemini("не должно вызываться");
+      const { dialog } = await makeDialog(gemini);
+
+      const result = await dialog.handleTurn(turn("Вопрос", { budgetMs: 0 }), silent);
+
+      assert.equal(result.outcome, "apology");
+      assert.equal(result.failure, "timeout");
+      assert.equal(gemini.calls.length, 0, "a doomed call must not be started");
+    });
+
+    it("still answers in Мимир's voice rather than letting Alice cut in", async () => {
+      const { dialog } = await makeDialog();
+
+      const result = await dialog.handleTurn(turn("Вопрос", { budgetMs: 0 }), silent);
+
+      assert.match(result.text, /не успел ответить/);
+      assert.equal(result.endSession, false);
+    });
+  });
+
+  /**
+   * Hearing the identical sentence three times running is what makes a voice
+   * assistant feel dead. The streak rides in Alice's session state, so the service
+   * itself stays stateless.
+   */
+  describe("repeated failures", () => {
+    async function failing() {
+      const { dialog } = await makeDialog(
+        stubGemini(async () => {
+          throw new GeminiError("timeout", "too slow");
+        }),
+      );
+      return dialog;
+    }
+
+    it("says something different each time, and counts the streak", async () => {
+      const dialog = await failing();
+
+      const first = await dialog.handleTurn(turn("Вопрос", { failures: 0 }), silent);
+      const second = await dialog.handleTurn(turn("Вопрос", { failures: 1 }), silent);
+      const third = await dialog.handleTurn(turn("Вопрос", { failures: 2 }), silent);
+
+      assert.equal(first.consecutiveFailures, 1);
+      assert.equal(second.consecutiveFailures, 2);
+      assert.equal(third.consecutiveFailures, 3);
+      assert.equal(
+        new Set([first.text, second.text, third.text]).size,
+        3,
+        "three failures in a row must not produce the same sentence three times",
+      );
+    });
+
+    it("admits it is a malfunction once the streak is long", async () => {
+      const dialog = await failing();
+
+      const result = await dialog.handleTurn(turn("Вопрос", { failures: 5 }), silent);
+
+      assert.match(result.text, /неполадки/);
+    });
+
+    it("keeps the microphone open even then", async () => {
+      const dialog = await failing();
+
+      const result = await dialog.handleTurn(turn("Вопрос", { failures: 9 }), silent);
+
+      assert.equal(result.endSession, false, "the user decides when to give up, not us");
+    });
+
+    it("is reset by a single successful answer", async () => {
+      const { dialog } = await makeDialog(stubGemini("Ответ."));
+
+      const result = await dialog.handleTurn(turn("Вопрос", { failures: 2 }), silent);
+
+      assert.equal(result.outcome, "answer");
+      assert.equal(result.consecutiveFailures, 0);
+    });
+
+    // A refused topic is the model working as intended, not Мимир breaking.
+    it("does not count a refused topic", async () => {
+      const { dialog } = await makeDialog(
+        stubGemini(async () => {
+          throw new GeminiError("blocked", "safety");
+        }),
+      );
+
+      const result = await dialog.handleTurn(turn("Вопрос", { failures: 2 }), silent);
+
+      assert.equal(result.consecutiveFailures, 2, "a refusal must not escalate");
+      assert.match(result.text, /эту тему я обсуждать не могу/);
+    });
+
+    it("carries the streak across a turn that never reached the model", async () => {
+      const { dialog } = await makeDialog();
+
+      const result = await dialog.handleTurn(turn("Что ты умеешь?", { failures: 2 }), silent);
+
+      assert.equal(result.outcome, "help");
+      assert.equal(result.consecutiveFailures, 2, "asking for help must not hide the streak");
     });
   });
 

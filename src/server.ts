@@ -2,7 +2,7 @@ import "dotenv/config";
 import { buildApp } from "./app.ts";
 import { type Env, loadEnv } from "./config/env.ts";
 import { loadSystemPrompt } from "./config/system-prompt.ts";
-import { checkModelAvailable, GeminiError, GeminiService } from "./services/gemini.ts";
+import { GeminiError, GeminiService } from "./services/gemini.ts";
 import { HistoryService } from "./services/history.ts";
 
 const PURGE_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -50,7 +50,7 @@ if (systemPrompt.created) {
 
 const preflightStartedAt = Date.now();
 try {
-  await checkModelAvailable(env.GEMINI_API_KEY, env.GEMINI_MODEL);
+  await gemini.warmUp();
   app.log.info(
     { model: env.GEMINI_MODEL, ms: Date.now() - preflightStartedAt },
     "gemini preflight ok",
